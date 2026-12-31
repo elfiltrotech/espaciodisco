@@ -1,0 +1,481 @@
+// =============================================================================
+// espaciodisco — ¿qué está ocupando el espacio de tu disco?
+//
+// Este archivo es el programa completo. Está escrito en Blood, un lenguaje de
+// programación. Si nunca has programado, no hace falta entender cada línea:
+// los comentarios (las líneas que empiezan por //) explican qué hace cada
+// parte, en español y con palabras sencillas.
+//
+// Idea general, en cinco pasos:
+//   1. Leer lo que la persona escribió en la terminal (opciones y carpeta).
+//   2. Recorrer esa carpeta y sumar el tamaño de los archivos.
+//   3. Ordenar de mayor a menor.
+//   4. Dibujar una tabla con barras de colores, tamaños y porcentajes.
+//   5. Si algo falla (carpeta ilegible, opción mal escrita), avisar y no romper.
+//
+// El programa NUNCA borra ni modifica archivos. Solo lee y muestra.
+// =============================================================================
+
+// Un "namespace" es el nombre del paquete. Aquí coincide con el nombre del
+// programa: espaciodisco.
+namespace espaciodisco
+
+// -----------------------------------------------------------------------------
+// Datos que el programa guarda en memoria
+//
+// Un "struct" es una ficha con varios campos. Como una ficha de biblioteca:
+// cada ficha tiene título, autor, etc. Aquí cada ficha describe una fila de
+// la tabla, las opciones de la persona, o un total acumulado.
+// -----------------------------------------------------------------------------
+
+// Una fila de la tabla: una subcarpeta o un archivo suelto.
+struct Entrada {
+    nombre: str,      // lo que se ve en pantalla, por ejemplo ".rustup/" o "foto.jpg"
+    ruta: str,        // la ruta completa en el disco
+    es_dir: bool,     // true si es una carpeta, false si es un archivo
+    bytes: u64,       // tamaño en bytes (un byte es la unidad mínima de un archivo)
+    archivos: u64,    // cuántos archivos hay dentro (1 si esta fila ya es un archivo)
+}
+
+// Lo que la persona pidió al ejecutar el programa.
+struct Opciones {
+    ruta: str,        // carpeta a analizar; si no se indica ninguna, se usa "." (la actual)
+    top: u64,         // cuántas filas mostrar (por defecto 10)
+    archivos: bool,   // true si se pidió --archivos (listar archivos, no subcarpetas)
+    color: bool,      // true si hay que pintar las barras con colores
+    ayuda: bool,      // true si se pidió -h o --ayuda
+}
+
+// Un recuento: bytes, número de archivos, y cuántos elementos no se pudieron leer.
+struct Total {
+    bytes: u64,
+    archivos: u64,
+    omitidos: u64,    // carpetas o archivos que el sistema no dejó leer (por permisos, etc.)
+}
+
+// Constantes: números fijos que no cambian durante la ejecución.
+const BARRA: u64 = 34         // la barra de cada fila mide 34 caracteres de ancho
+const ANCHO_NOMBRE: u64 = 44  // los nombres más largos se recortan a 44 caracteres
+
+// -----------------------------------------------------------------------------
+// Texto de ayuda
+//
+// Se muestra con:  ./espaciodisco --ayuda
+// Las triples comillas """ ... """ permiten un texto de varias líneas.
+// -----------------------------------------------------------------------------
+fn ayuda() -> str {
+    """
+espaciodisco: muestra qué carpetas y archivos ocupan tu disco
+
+Uso: espaciodisco [opciones] [carpeta]
+
+  -n, --top N     cuántas filas mostrar (por defecto 10)
+  -a, --archivos  lista los archivos más grandes en vez de las subcarpetas
+      --color     usa colores aunque la salida no sea una terminal
+      --sin-color nunca usa colores
+  -h, --ayuda     muestra esta ayuda
+"""
+}
+
+// -----------------------------------------------------------------------------
+// Leer las opciones de la línea de comandos
+//
+// Cuando escribes  ./espaciodisco -n 6 ~
+// el sistema entrega al programa una lista de palabras: ["-n", "6", "~"].
+// Esta función recorre esa lista y rellena la ficha Opciones.
+//
+// "needs" indica qué servicios del sistema usa (aquí: argumentos y terminal).
+// "fails" indica qué errores puede devolver (opción mal escrita, número demasiado grande).
+// -----------------------------------------------------------------------------
+fn leer_opciones() -> Opciones needs { std.sys.Env, std.sys.Stdio } fails { std.Malformed, std.Overflow } {
+    let args = std.os.args()
+    // Valores por defecto:
+    //   ruta = "."  (la carpeta en la que estás ahora)
+    //   top = 10
+    //   color = true solo si la salida es una terminal de verdad
+    //           (si rediriges a un archivo, los colores se apagan solos)
+    let o = Opciones { ruta: ".", top: 10, archivos: false, color: std.sys.Stdio.is_tty(1), ayuda: false }
+    let tiene_ruta = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--ayuda" || a == "--help" {
+            o.ayuda = true
+        } else {
+            if a == "-a" || a == "--archivos" {
+                o.archivos = true
+            } else {
+                if a == "--color" {
+                    o.color = true
+                } else {
+                    if a == "--sin-color" {
+                        o.color = false
+                    } else {
+                        if a == "-n" || a == "--top" {
+                            // El número va DESPUÉS de -n. Avanzamos una posición para leerlo.
+                            i += 1
+                            if i >= args.len() { fail std.Malformed { at: i } }
+                            o.top = std.num.parse_u64(args[i])?
+                        } else {
+                            // Cualquier otra palabra que empiece por "-" es una opción desconocida.
+                            if a.starts_with("-") && a.len() > 1 { fail std.Malformed { at: i } }
+                            // Si ya había una carpeta, una segunda ruta es un error.
+                            if tiene_ruta { fail std.Malformed { at: i } }
+                            o.ruta = a.clone()
+                            tiene_ruta = true
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    // Pedir 0 filas no tiene sentido: se muestra al menos 1.
+    if o.top == 0 { o.top = 1 }
+    move o
+}
+
+// -----------------------------------------------------------------------------
+// Medir una carpeta: sumar el tamaño de todos sus archivos
+//
+// Recorre la carpeta y todas sus subcarpetas. Por cada archivo normal suma
+// su tamaño. No sigue enlaces simbólicos (atajos), para no contar nada dos
+// veces ni entrar en un ciclo.
+//
+// Si un archivo o una subcarpeta no se puede leer, se anota en "omitidos"
+// y se sigue con el resto. El programa no se detiene por un permiso denegado.
+// -----------------------------------------------------------------------------
+/// Suma el tamaño de los archivos normales dentro de `ruta` (sin seguir enlaces simbólicos).
+fn medir(ruta: str) -> Total needs { std.sys.Fs } fails { std.sys.IoError } {
+    let t = Total { bytes: 0, archivos: 0, omitidos: 0 }
+    // walk_dir_report recorre el árbol y también informa de lo que no pudo abrir.
+    let rep = std.fs_ops.walk_dir_report(ruta)?
+    t.omitidos += rep.skipped.len()
+    for e in rep.entries {
+        // Las carpetas en sí no ocupan el espacio que nos interesa: saltamos.
+        if e.is_dir { continue }
+        // lstat mira el archivo SIN seguir el enlace simbólico.
+        let st = std.sys.Fs.lstat(e.path) catch { std.sys.IoError { .. } => { t.omitidos += 1; continue } }
+        // Solo se cuentan archivos normales. Un enlace simbólico no es .File.
+        if st.kind == .File {
+            t.bytes += st.len
+            t.archivos += 1
+        }
+    }
+    move t
+}
+
+// -----------------------------------------------------------------------------
+// Convertir un número de bytes a un texto fácil de leer
+//
+// 1024 bytes = 1 KB, 1024 KB = 1 MB, y así. Son unidades binarias, las mismas
+// que usa "du -h". El resultado usa coma decimal, como en español: "581,0 MB".
+// -----------------------------------------------------------------------------
+fn tamano(b: u64) -> str {
+    let unidades = ["B", "KB", "MB", "GB", "TB"]
+    if b < 1024 { return "$b B" }
+    let valor = b.to_f64()
+    let u: u64 = 0
+    // Mientras quepa en la unidad siguiente, dividimos entre 1024 y subimos de unidad.
+    while valor >= 1024.0 && u < 4 {
+        valor = valor / 1024.0
+        u += 1
+    }
+    // Redondeo a un decimal: multiplicar por 10, redondear, y volver a partir.
+    let decimas = (valor * 10.0 + 0.5).to_u64()
+    "${decimas / 10},${decimas % 10} ${unidades[u]}"
+}
+
+// -----------------------------------------------------------------------------
+// Porcentaje de una parte respecto al total, con un decimal: "61,1 %"
+// Si el total es 0 (carpeta vacía), se muestra "0,0 %" para no dividir entre cero.
+// -----------------------------------------------------------------------------
+fn porcentaje(parte: u64, total: u64) -> str {
+    if total == 0 { return "0,0 %" }
+    let d = (parte.to_f64() * 1000.0 / total.to_f64() + 0.5).to_u64()
+    "${d / 10},${d % 10} %"
+}
+
+// -----------------------------------------------------------------------------
+// Contar caracteres de un texto
+//
+// No basta con mirar los bytes: una letra como "á" o el símbolo "…" ocupa
+// más de un byte, pero en pantalla cuenta como un solo carácter.
+// -----------------------------------------------------------------------------
+fn ancho(s: str) -> u64 {
+    let n: u64 = 0
+    for _ in s.chars() { n += 1 }
+    n
+}
+
+// -----------------------------------------------------------------------------
+// Recortar un nombre demasiado largo para que la tabla no se desborde
+//
+// Si el nombre cabe, se deja igual. Si no:
+//   - nombres de carpeta: se corta por el final y se pone "…"
+//   - rutas de archivo (--archivos): se conserva la primera carpeta y el
+//     nombre del archivo, y el medio se sustituye por "…", por ejemplo
+//     ".rustup/…/lib/libLLVM.so"
+// -----------------------------------------------------------------------------
+/// Acorta `s` a `max` caracteres. Con `por_la_izquierda` (rutas de archivo), conserva
+/// la primera carpeta y el final de la ruta: ".rustup/…/lib/libLLVM.so".
+fn recortar(s: str, max: u64, por_la_izquierda: bool) -> str {
+    let total = ancho(s)
+    if total <= max { return s.clone() }
+    if por_la_izquierda {
+        let barra = s.find("/") ?? total
+        if barra + 2 < max {
+            let prefijo = s[0..barra + 1].clone()
+            let resto_max = max - barra - 2
+            let cola = recortar_inicio(s[barra + 1..s.len()].clone(), resto_max)
+            let cola = if cola.starts_with("/") { cola[1..cola.len()].clone() } else { cola }
+            return "$prefijo…/$cola"
+        }
+        return "…${recortar_inicio(s, max - 1)}"
+    }
+    // Recorte normal: se copian caracteres hasta max-1 y se añade "…".
+    let r = ""
+    let n: u64 = 0
+    for c in s.chars() {
+        if n + 1 >= max { break }
+        r.push(std.text.from_scalar(c))
+        n += 1
+    }
+    r.push("…")
+    move r
+}
+
+/// Devuelve los últimos `max` caracteres de `s`.
+fn recortar_inicio(s: str, max: u64) -> str {
+    let total = ancho(s)
+    if total <= max { return s.clone() }
+    let saltar = total - max
+    let r = ""
+    let i: u64 = 0
+    for c in s.chars() {
+        if i >= saltar { r.push(std.text.from_scalar(c)) }
+        i += 1
+    }
+    move r
+}
+
+// -----------------------------------------------------------------------------
+// Alinear columnas
+//
+// relleno: añade espacios a la derecha (nombres a la izquierda).
+// derecha: añade espacios a la izquierda (números alineados a la derecha).
+// Así las barras, los tamaños y los porcentajes quedan en columnas rectas.
+// -----------------------------------------------------------------------------
+fn relleno(s: str, ancho_col: u64) -> str {
+    let r = s.clone()
+    let n = ancho(s)
+    while n < ancho_col {
+        r.push(" ")
+        n += 1
+    }
+    move r
+}
+
+fn derecha(s: str, ancho_col: u64) -> str {
+    let r = ""
+    let n = ancho(s)
+    while n < ancho_col {
+        r.push(" ")
+        n += 1
+    }
+    r.push(s)
+    move r
+}
+
+// -----------------------------------------------------------------------------
+// Color de cada fila
+//
+// Hay 8 colores. La primera fila usa el primero (rojo), la segunda el
+// segundo (naranja), y así. Si hay más de 8 filas, se vuelve a empezar.
+// Los números son rojo, verde y azul (0 a 255), el mismo sistema que usa
+// una pantalla para mezclar colores.
+// -----------------------------------------------------------------------------
+fn color_fila(i: u64) -> str {
+    let paleta = ["239;68;68", "249;115;22", "234;179;8", "34;197;94", "20;184;166", "59;130;246", "139;92;246", "236;72;153"]
+    paleta[i % paleta.len()].clone()
+}
+
+// -----------------------------------------------------------------------------
+// Dibujar la barra de una fila
+//
+// La barra más larga (34 caracteres) corresponde al elemento MÁS GRANDE de
+// la lista, no al total. Así se ve de un vistazo quién ocupa más respecto
+// al primero. El porcentaje, en cambio, sí es respecto al total de la carpeta.
+//
+// Con color: se pintan espacios con fondo de color (códigos ANSI de la terminal).
+// Sin color: se usan los bloques █ (lleno) y ░ (vacío).
+// Si un elemento ocupa algo pero es tan pequeño que la barra daría 0, se
+// pinta al menos 1 carácter, para que no desaparezca.
+// -----------------------------------------------------------------------------
+fn barra(parte: u64, maximo: u64, i: u64, color: bool) -> str {
+    let llenos: u64 = 0
+    if maximo > 0 {
+        llenos = (parte.to_f64() * BARRA.to_f64() / maximo.to_f64() + 0.5).to_u64()
+    }
+    if parte > 0 && llenos == 0 { llenos = 1 }
+    if llenos > BARRA { llenos = BARRA }
+    let vacios = BARRA - llenos
+    let s = ""
+    if color {
+        s.push("\u{1b}[48;2;${color_fila(i)}m${" ".repeat(llenos)}\u{1b}[0m")
+        s.push("\u{1b}[48;2;55;55;65m${" ".repeat(vacios)}\u{1b}[0m")
+    } else {
+        s.push("█".repeat(llenos))
+        s.push("░".repeat(vacios))
+    }
+    move s
+}
+
+// -----------------------------------------------------------------------------
+// Ordenar de mayor a menor
+//
+// Primero el que más bytes ocupa. Si dos empatan, se ordenan por nombre
+// (orden alfabético), para que el resultado sea siempre el mismo.
+// -----------------------------------------------------------------------------
+fn ordenar_desc(mut v: Vec<Entrada>) {
+    v.sort_by { (a: Entrada, b: Entrada) -> Ordering =>
+        if a.bytes == b.bytes { std.text.cmp(a.nombre, b.nombre) } else { b.bytes.cmp(a.bytes) }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Punto de entrada: aquí empieza el programa cuando lo ejecutas
+//
+// main llama a ejecutar() y traduce los errores a un mensaje claro:
+//   código 0 = todo bien
+//   código 1 = no se pudo leer la carpeta
+//   código 2 = opción no válida (entonces también se muestra la ayuda)
+// -----------------------------------------------------------------------------
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    try {
+        ejecutar()?
+        0
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("espaciodisco: no se pudo leer '$path' ($kind)")
+            1
+        },
+        std.Overflow { .. } | std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("espaciodisco: opción no válida\n")
+            std.sys.Stdio.eprintln(ayuda())
+            2
+        },
+    }
+}
+
+// -----------------------------------------------------------------------------
+// El trabajo de verdad
+//
+// 1. Leer opciones.
+// 2. Comprobar que la ruta existe y es una carpeta.
+// 3. Según el modo:
+//      --archivos : recorrer TODO el árbol y listar cada archivo.
+//      normal     : mirar solo el primer nivel (subcarpetas y archivos sueltos)
+//                   y, para cada subcarpeta, medir todo lo que hay dentro.
+// 4. Ordenar, dibujar y escribir el resultado en la terminal.
+// -----------------------------------------------------------------------------
+fn ejecutar() -> () needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let o = leer_opciones()?
+    if o.ayuda {
+        std.sys.Stdio.write_out(ayuda())?
+        return
+    }
+    // stat sigue el enlace si la ruta pedida es un atajo; si no es carpeta, error.
+    let raiz = std.sys.Fs.stat(o.ruta)?
+    if raiz.kind != .Dir {
+        fail std.sys.IoError { kind: .NotDir, path: o.ruta.clone() }
+    }
+    // Si la ruta termina en "/" (salvo que sea solo "/"), se quita esa barra final
+    // para que los nombres relativos queden limpios.
+    let base = if o.ruta.ends_with("/") && o.ruta.len() > 1 { o.ruta[0..o.ruta.len() - 1].clone() } else { o.ruta.clone() }
+
+    let filas: Vec<Entrada> = []
+    let total = Total { bytes: 0, archivos: 0, omitidos: 0 }
+
+    if o.archivos {
+        // Modo archivos: se entra en todas las subcarpetas y cada archivo es una fila.
+        let rep = std.fs_ops.walk_dir_report(base)?
+        total.omitidos += rep.skipped.len()
+        for e in rep.entries {
+            if e.is_dir { continue }
+            let st = std.sys.Fs.lstat(e.path) catch { std.sys.IoError { .. } => { total.omitidos += 1; continue } }
+            if st.kind != .File { continue }
+            total.bytes += st.len
+            total.archivos += 1
+            let nombre = std.path.relative(base, e.path)
+            filas.push(Entrada { nombre, ruta: e.path.clone(), es_dir: false, bytes: st.len, archivos: 1 })
+        }
+    } else {
+        // Modo normal: solo el primer nivel. Cada subcarpeta se mide por dentro
+        // con medir(), que suma todos sus archivos.
+        for d in std.sys.Fs.list(base)? {
+            let ruta = std.path.join(base, d.name)
+            let st = std.sys.Fs.lstat(ruta) catch { std.sys.IoError { .. } => { total.omitidos += 1; continue } }
+            if st.kind == .Dir {
+                let t = medir(ruta)?
+                total.bytes += t.bytes
+                total.archivos += t.archivos
+                total.omitidos += t.omitidos
+                filas.push(Entrada { nombre: "${d.name}/", ruta, es_dir: true, bytes: t.bytes, archivos: t.archivos })
+            } else {
+                if st.kind == .File {
+                    total.bytes += st.len
+                    total.archivos += 1
+                    filas.push(Entrada { nombre: d.name.clone(), ruta, es_dir: false, bytes: st.len, archivos: 1 })
+                }
+            }
+        }
+    }
+
+    ordenar_desc(mut filas)
+
+    // Códigos de color ANSI. Si no hay color, estas cadenas quedan vacías
+    // y el texto sale normal.
+    let esc = "\u{1b}"
+    let negrita = if o.color { "$esc[1m" } else { "" }
+    let tenue = if o.color { "$esc[38;2;170;170;180m" } else { "" }
+    let rojo = if o.color { "$esc[1;38;2;239;68;68m" } else { "" }
+    let fin = if o.color { "$esc[0m" } else { "" }
+
+    let titulo = if o.archivos { "Archivos más grandes en" } else { "¿Qué ocupa espacio en" }
+    let salida = "\n$rojo▌$fin $negrita$titulo $base$fin\n"
+    salida.push("$tenue  ${tamano(total.bytes)} en ${total.archivos} archivos$fin\n\n")
+
+    // Solo se muestran las primeras "top" filas (10 por defecto).
+    let mostrar = std.num.min(o.top, filas.len())
+    // El ancho de la columna de nombres es el del nombre más largo que se va a mostrar
+    // (ya recortado), para que las barras empiecen todas en la misma columna.
+    let col: u64 = 0
+    for i in 0..mostrar {
+        col = std.num.max(col, ancho(recortar(filas[i].nombre, ANCHO_NOMBRE, o.archivos)))
+    }
+    // La barra se escala respecto al elemento más grande (el primero, ya ordenado).
+    let maximo = if filas.len() > 0 { filas[0].bytes } else { 0 }
+
+    for i in 0..mostrar {
+        let f = filas[i]
+        let nombre = relleno(recortar(f.nombre, ANCHO_NOMBRE, o.archivos), col)
+        salida.push("  $nombre  ${barra(f.bytes, maximo, i, o.color)}  ${derecha(tamano(f.bytes), 10)}  $tenue${derecha(porcentaje(f.bytes, total.bytes), 7)}$fin\n")
+    }
+
+    // Si hay más elementos de los que caben en "top", se resume el resto en una línea.
+    if filas.len() > mostrar {
+        let resto: u64 = 0
+        for i in mostrar..filas.len() { resto += filas[i].bytes }
+        let que = if o.archivos { "archivo" } else { "elemento" }
+        let mas = filas.len() - mostrar
+        let plural = if mas == 1 { "" } else { "s" }
+        salida.push("$tenue  … y $mas $que$plural más: ${tamano(resto)}$fin\n")
+    }
+    // Aviso si alguna carpeta o archivo no se pudo leer.
+    if total.omitidos > 0 {
+        salida.push("$tenue  (${total.omitidos} elementos no se pudieron leer y no se cuentan)$fin\n")
+    }
+    salida.push("\n")
+    std.sys.Stdio.write_out(salida)?
+}

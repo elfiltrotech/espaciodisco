@@ -1,0 +1,5 @@
+Package {
+    name: "espaciodisco"
+    version: "0.1.0"
+    entry: "espaciodisco.main"
+}
